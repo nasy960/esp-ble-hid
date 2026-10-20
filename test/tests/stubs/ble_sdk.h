@@ -108,6 +108,7 @@ struct ble_gap_event {
 #define BLE_HS_ADV_F_BREDR_UNSUP 2
 #define BLE_GAP_CONN_MODE_UND 0
 #define BLE_GAP_DISC_MODE_GEN 0
+#define BLE_GAP_DISC_MODE_NON 1
 #define BLE_HS_FOREVER -1
 #define BLE_ERR_REM_USER_CONN_TERM 0x13
 #define BLE_HS_EALREADY 2

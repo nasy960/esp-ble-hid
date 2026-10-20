@@ -1,5 +1,6 @@
 #include "ble_switch.h"
 #include "input_router.h"
+#include "input_timing.h"
 #include "ble_report_map.h"
 #include "status_led.h"
 #include "os_profile.h"
@@ -44,6 +45,10 @@ static struct ble_npl_callout poll_timer;
 static struct ble_npl_event input_wakeup;
 static input_router_t router;
 static uint8_t own_addr_type;
+static int advertising_mode=-1;
+static int64_t advertising_retry_at;
+static timing_stream_t mouse_rx[ROUTER_SOURCES];
+static timing_samples_t mouse_queue_delay;
 static atomic_uchar selected_leds;
 uint8_t ble_switch_leds(void) { return atomic_load(&selected_leds); }
 static int pairing_slot = -1;
@@ -82,6 +87,11 @@ typedef struct {
     bool params_requested, params_l2cap;
     uint32_t params_token;
     unsigned params_attempts;
+    timing_stream_t mouse_submit;
+    timing_samples_t mouse_submit_age;
+    int64_t mouse_oldest_at;
+    uint32_t notify_alloc_failures, notify_submit_failures;
+    int notify_last_rc;
     uint32_t notify_failures, mouse_overflows, key_overflows, stale_drops;
     int64_t backlog_started;
     int64_t params_retry_at;
@@ -136,6 +146,7 @@ enum { ATTR_INFO, ATTR_MAP, ATTR_CONTROL, ATTR_KEYS, ATTR_MOUSE, ATTR_LEDS, ATTR
 static void neutralize(connection_t *c)
 {
     mouse_pending_clear(&c->mouse_pending);
+    c->mouse_oldest_at=0;
     keyboard_pending_clear(&c->key_pending);
     c->backlog_started = 0;
     if (!c->release_pending) c->release_started = 0;
@@ -242,18 +253,35 @@ static void advertise(void)
     if (reset_pending || profile_pending >= 0) return;
     unsigned used = 0;
     for (unsigned i = 0; i < CONNECTIONS; ++i) used += connections[i].handle != NO_HANDLE;
-    if (used == CONNECTIONS || ble_gap_adv_active() || !ble_hs_synced()) return;
+    bool known=false;
+    for(unsigned i=0;i<PEERS_MAX;++i) known |= peers[i].valid != 0;
+    int mode=enrolling() ? 1 : known ? 0 : -1;
+    if (!ble_hs_synced()) return;
+    if (ble_gap_adv_active()) {
+        if(mode==advertising_mode && used<CONNECTIONS) return;
+        if(ble_gap_adv_stop()) return;
+    }
+    if(mode<0 || used==CONNECTIONS) { advertising_mode=-1;return; }
+    if(esp_timer_get_time()<advertising_retry_at) return;
     const ble_uuid16_t hid_uuid = BLE_UUID16_INIT(0x1812);
     struct ble_hs_adv_fields fields = {0};
-    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
-    fields.uuids16 = &hid_uuid; fields.num_uuids16 = 1; fields.uuids16_is_complete = 1;
-    fields.appearance = 0x03c1; fields.appearance_is_present = 1;
-    fields.name = (uint8_t *)DEVICE_NAME; fields.name_len = strlen(DEVICE_NAME); fields.name_is_complete = 1;
-    int rc = ble_gap_adv_set_fields(&fields);
-    struct ble_gap_adv_params params = { .conn_mode=BLE_GAP_CONN_MODE_UND, .disc_mode=BLE_GAP_DISC_MODE_GEN,
-                                        .itvl_min=160, .itvl_max=240 };
-    if (!rc) rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
-    if (rc && rc != BLE_HS_EALREADY) ESP_LOGW(TAG, "Advertising failed rc=%d", rc);
+    fields.flags = BLE_HS_ADV_F_BREDR_UNSUP;
+    if(mode==1) {
+        fields.flags |= BLE_HS_ADV_F_DISC_GEN;
+        fields.uuids16=&hid_uuid;fields.num_uuids16=1;fields.uuids16_is_complete=1;
+        fields.appearance=0x03c1;fields.appearance_is_present=1;
+        fields.name=(uint8_t *)DEVICE_NAME;fields.name_len=strlen(DEVICE_NAME);fields.name_is_complete=1;
+    }
+    int rc=ble_gap_adv_set_fields(&fields);
+    struct ble_gap_adv_params params={.conn_mode=BLE_GAP_CONN_MODE_UND,
+        .disc_mode=mode==1 ? BLE_GAP_DISC_MODE_GEN : BLE_GAP_DISC_MODE_NON,
+        .itvl_min=160,.itvl_max=240};
+    if(!rc) rc=ble_gap_adv_start(own_addr_type,NULL,BLE_HS_FOREVER,&params,gap_event,NULL);
+    if(!rc) advertising_mode=mode;
+    else {
+        advertising_retry_at=esp_timer_get_time()+250000;
+        if(rc!=BLE_HS_EALREADY) ESP_LOGW(TAG,"Advertising failed rc=%d",rc);
+    }
 }
 static void disconnect(connection_t *c)
 {
@@ -522,10 +550,16 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 static bool notify(connection_t *c, uint16_t attr, const uint8_t *data, size_t length)
 {
     struct os_mbuf *om = ble_hs_mbuf_from_flat(data, length);
-    if (!om) { ++c->notify_failures; return false; }
+    if (!om) { ++c->notify_failures; ++c->notify_alloc_failures; return false; }
     // Target an individual connection. Never broadcast HID notifications.
     int rc = ble_gatts_notify_custom(c->handle, attr, om);
-    if (rc) ++c->notify_failures;
+    if (rc) { ++c->notify_failures;++c->notify_submit_failures;c->notify_last_rc=rc; }
+    else if(attr==mouse_handle) {
+        int64_t now=esp_timer_get_time();
+        timing_arrival(&c->mouse_submit,now);
+        if(c->mouse_oldest_at && now>=c->mouse_oldest_at)
+            timing_sample(&c->mouse_submit_age,(uint32_t)(now-c->mouse_oldest_at));
+    }
     return rc == 0;
 }
 static void switch_to(unsigned target);
@@ -559,6 +593,7 @@ static void flush_state(connection_t *c)
         for (unsigned n=0; n<4 && mouse_pending_peek(&c->mouse_pending, mouse); ++n) {
             if (!notify(c, mouse_handle, mouse, 7)) break;
             mouse_pending_commit(&c->mouse_pending, mouse);
+            if(!c->mouse_pending.count) c->mouse_oldest_at=0;
         }
         c->mouse_dirty = c->mouse_pending.count != 0;
     }
@@ -730,8 +765,23 @@ static void inspect_os_identity(void)
         ESP_LOGI(TAG,"B connection uses_rpa=%d encrypted=%d bonded=%d",rpa,desc.sec_state.encrypted,desc.sec_state.bonded);
     } else ESP_LOGI(TAG,"B not connected; connection address unavailable");
 }
+static void print_timing(const char *label,const timing_samples_t *t)
+{
+    ESP_LOGI(TAG,"%s n=%lu avg_us=%llu max_us=%lu over15ms=%lu over30ms=%lu",label,
+        (unsigned long)t->count,(unsigned long long)(t->count?t->sum/t->count:0),
+        (unsigned long)t->max,(unsigned long)t->over15,(unsigned long)t->over30);
+}
 static void run_command(const char *line)
 {
+    if (!strcmp(line,"timing reset")) {
+        portENTER_CRITICAL(&overflow_lock);memset(mouse_rx,0,sizeof(mouse_rx));portEXIT_CRITICAL(&overflow_lock);
+        memset(&mouse_queue_delay,0,sizeof(mouse_queue_delay));
+        for(unsigned i=0;i<CONNECTIONS;++i) {
+            memset(&connections[i].mouse_submit,0,sizeof(connections[i].mouse_submit));
+            memset(&connections[i].mouse_submit_age,0,sizeof(connections[i].mouse_submit_age));
+        }
+        ESP_LOGI(TAG,"Mouse timing counters reset; move mouse then run status");return;
+    }
     if (!strcmp(line,"os retry")) {
         b_os_bonds_retry();
         ESP_LOGI(TAG,"B saved-key retry enabled; reconnect B, no bonds deleted");
@@ -768,7 +818,7 @@ static void run_command(const char *line)
     } else if (!strcmp(line, "a") || !strcmp(line, "b")) {
         switch_to(line[0] == 'a' ? 0 : 1);
     } else if (!strcmp(line, "status")) {
-        ESP_LOGI(TAG, "Legacy storage bank=%u; B OS keys selected automatically by verified laptop name", os_profile_active());
+        ESP_LOGI(TAG, "Legacy storage bank=%u; B OS keys selected by saved-key authentication", os_profile_active());
         ESP_LOGI(TAG, "Selected=%c A-ready=%d B-ready=%d pairing=%c", 'A'+router.target,
                  ready(0), ready(1), enrolling() ? 'A'+pairing_slot : '-');
         portENTER_CRITICAL(&overflow_lock);
@@ -777,6 +827,14 @@ static void run_command(const char *line)
         ESP_LOGI(TAG, "USB sources=0x%lX reports=%lu queue=%u previous_release=%d",
                  (unsigned long)sources, (unsigned long)reports,
                  (unsigned)uxQueueMessagesWaiting(input_queue), previous_release_pending());
+        for(unsigned i=0;i<ROUTER_SOURCES;++i) {
+            timing_stream_t snapshot;
+            portENTER_CRITICAL(&overflow_lock);snapshot=mouse_rx[i];portEXIT_CRITICAL(&overflow_lock);
+            if(!snapshot.reports) continue;
+            ESP_LOGI(TAG,"Mouse USB source=%u reports=%lu gaps_over100ms_idle_or_stall=%lu",i,(unsigned long)snapshot.reports,(unsigned long)snapshot.pauses);
+            print_timing("mouse USB gap <=100ms",&snapshot.gaps);
+        }
+        print_timing("mouse queue to handler",&mouse_queue_delay);
         for (unsigned i=0; i<CONNECTIONS; ++i) if (connections[i].handle != NO_HANDLE) {
             connection_t *c=&connections[i];
             log_connection(c);
@@ -789,11 +847,16 @@ static void run_command(const char *line)
                      c->slot >= 0 ? 'A'+c->slot : '?', c->mouse_pending.count,
                      (unsigned long)c->notify_failures, (unsigned long)c->mouse_overflows,
                      c->key_pending.count, (unsigned long)c->key_overflows, (unsigned long)c->stale_drops);
+            ESP_LOGI(TAG,"PC %c notify_alloc_failures=%lu notify_submit_failures=%lu last_submit_rc=%d mouse_submits=%lu submit_gaps_over100ms=%lu",'A'+c->slot,
+                (unsigned long)c->notify_alloc_failures,(unsigned long)c->notify_submit_failures,c->notify_last_rc,
+                (unsigned long)c->mouse_submit.reports,(unsigned long)c->mouse_submit.pauses);
+            print_timing("mouse submit gap <=100ms",&c->mouse_submit.gaps);
+            print_timing("mouse oldest pending to submit",&c->mouse_submit_age);
         }
         for (unsigned i = 0; i < PEERS_MAX; ++i) if (peers[i].valid)
             ESP_LOGI(TAG, "Saved identity %u -> PC %c", i, 'A'+peers[i].slot);
     } else {
-        ESP_LOGI(TAG, "Commands: os retry | os inspect | os ubuntu | os windows | pair a | pair b | pair off | a | b | status | forget a | forget b | help");
+        ESP_LOGI(TAG, "Commands: timing reset | os retry | os inspect | os ubuntu | os windows | pair a | pair b | pair off | a | b | status | forget a | forget b | help");
         ESP_LOGI(TAG, "Mouse button %d or Ctrl+Alt+F12 switches PCs. Register each OS to its PC slot.", CONFIG_INPUT_SWITCH_BUTTON);
         ESP_LOGI(TAG, "Ctrl+Alt+Shift+Left/Right enrolls A/B; Ctrl+Alt+Shift+Down cancels pairing.");
         ESP_LOGI(TAG, "Hold Ctrl+Alt+Shift+Backspace for 3 seconds to erase all A/B registrations.");
@@ -801,6 +864,10 @@ static void run_command(const char *line)
 }
 static void process_input(const input_event_t *event)
 {
+    if(event->type==INPUT && event->input.mouse && event->queued_at>0) {
+        int64_t elapsed=esp_timer_get_time()-event->queued_at;
+        if(elapsed>=0) timing_sample(&mouse_queue_delay,(uint32_t)elapsed);
+    }
     if (profile_pending >= 0) return;
     if (event->type == INPUT && event->input.keyboard) {
         const uint8_t *k = event->input.keys;
@@ -848,6 +915,7 @@ static void process_input(const input_event_t *event)
     c->buttons = output.mouse[0];
     bool moving = false;
     for (unsigned i = 1; i < 7; ++i) moving |= output.mouse[i] != 0;
+    if((moving || buttons_changed) && !c->mouse_pending.count) c->mouse_oldest_at=event->queued_at;
     if ((moving || buttons_changed) && !mouse_pending_push(&c->mouse_pending, output.mouse)) {
         ++c->mouse_overflows;
         neutralize(c);
@@ -1003,7 +1071,10 @@ static void enqueue(const input_event_t *event)
         } else if (event->type == INPUT) {
             ++usb_input_reports;
             if (event->input.keyboard) memcpy(source_keys[event->source], event->input.keys, HID_KEYS_BYTES);
-            if (event->input.mouse) source_buttons[event->source] = event->input.buttons;
+            if (event->input.mouse) {
+                source_buttons[event->source] = event->input.buttons;
+                timing_arrival(&mouse_rx[event->source],event->queued_at);
+            }
         }
     }
     if (xQueueSend(input_queue, event, 0) != pdTRUE) overflow = true;
@@ -1018,7 +1089,7 @@ void ble_switch_input(unsigned source, const hid_input_t *input)
 void ble_switch_usb_connected(unsigned source)
 {
     if (source >= ROUTER_SOURCES) return;
-    portENTER_CRITICAL(&overflow_lock); usb_sources |= 1u << source; portEXIT_CRITICAL(&overflow_lock);
+    portENTER_CRITICAL(&overflow_lock); usb_sources |= 1u << source; memset(&mouse_rx[source],0,sizeof(mouse_rx[source])); portEXIT_CRITICAL(&overflow_lock);
 }
 void ble_switch_remove(unsigned source)
 {

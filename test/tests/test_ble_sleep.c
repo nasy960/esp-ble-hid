@@ -69,12 +69,16 @@ esp_err_t nvs_commit(nvs_handle_t h) { (void)h;return 0; }
 esp_err_t nvs_erase_key(nvs_handle_t h,const char *k) { (void)h;(void)k;return 0; }
 int ble_store_util_delete_peer(const ble_addr_t *p) { (void)p;return 0; }
 int ble_store_clear(void) { return 0; }
-int ble_gap_adv_stop(void) { return 0; }
-bool ble_gap_adv_active(void) { return true; }
+static bool adv_active;
+static unsigned adv_starts,adv_stops;
+static struct ble_hs_adv_fields adv_fields;
+static struct ble_gap_adv_params adv_params;
+int ble_gap_adv_stop(void) { adv_active=false;++adv_stops;return 0; }
+bool ble_gap_adv_active(void) { return adv_active; }
 bool ble_hs_synced(void) { return true; }
-int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *p) { (void)p;return 0; }
+int ble_gap_adv_set_fields(const struct ble_hs_adv_fields *p) { adv_fields=*p;return 0; }
 int ble_gap_adv_start(uint8_t a,const void *b,int c,const struct ble_gap_adv_params *d,int (*e)(struct ble_gap_event *,void *),void *f)
-{ (void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return 0; }
+{ (void)a;(void)b;(void)c;(void)e;(void)f;adv_params=*d;adv_active=true;++adv_starts;return 0; }
 BaseType_t xQueueReceive(QueueHandle_t q,void *p,unsigned t) { (void)q;(void)p;(void)t;return 0; }
 unsigned uxQueueMessagesWaiting(QueueHandle_t q) { (void)q;return 0; }
 void *nimble_port_get_dflt_eventq(void) { return NULL; }
@@ -84,6 +88,8 @@ uint32_t ble_npl_time_ms_to_ticks32(uint32_t t) { return t; }
 void status_led_update(unsigned a,bool b,int c,bool d) { (void)a;(void)b;(void)c;(void)d; }
 static void setup(void)
 {
+    adv_active=false;adv_starts=adv_stops=0;advertising_mode=-1;advertising_retry_at=0;
+    memset(mouse_rx,0,sizeof(mouse_rx));memset(&mouse_queue_delay,0,sizeof(mouse_queue_delay));
     trial_failures=trial_successes=0;managed_b=false;mock_encrypted=mock_bonded=true;
     name_submit_rc=0;security_starts=0;gap_rc=0;l2cap_rc=0;gap_calls=l2cap_calls=0;interval=12;
     profile_pending=-1;selected_profile=0;profile_saves=0;reboots=0;profile_save_fail=false;
@@ -340,10 +346,42 @@ static void interval_fallback(void)
     setup();c=&connections[1];c->params_requested=false;interval=36;
     request_fast_connection(c);assert(gap_calls==1 && c->params_requested && l2cap_calls==0);
 }
+static void advertising_privacy(void)
+{
+    setup();connections[0].handle=connections[1].handle=NO_HANDLE;
+    advertise();assert(!adv_active && adv_starts==0); // No registrations and no enrollment.
+    peers[0]=(peer_t){.valid=1,.slot=0};advertise();
+    assert(adv_active && !adv_fields.name_len && !adv_fields.num_uuids16);
+    assert(!(adv_fields.flags & BLE_HS_ADV_F_DISC_GEN) && adv_params.disc_mode==BLE_GAP_DISC_MODE_NON);
+    assert(adv_params.conn_mode==BLE_GAP_CONN_MODE_UND); // Reconnect still possible.
+    advertise();assert(adv_starts==1);
+    begin_pairing(1);advertise();assert(adv_starts==2 && adv_fields.name_len && adv_fields.num_uuids16==1);
+    assert(adv_params.disc_mode==BLE_GAP_DISC_MODE_GEN);
+    cancel_pairing();advertise();assert(adv_starts==3 && !adv_fields.name_len);
+    begin_pairing(1);advertise();now_us=pairing_deadline+1;advertise();
+    assert(!adv_fields.name_len && adv_params.disc_mode==BLE_GAP_DISC_MODE_NON);
+    memset(peers,0,sizeof(peers));advertise();assert(!adv_active);
+}
+static void mouse_timing(void)
+{
+    timing_stream_t stream={0};
+    timing_arrival(&stream,1000);timing_arrival(&stream,9000);timing_arrival(&stream,29000);
+    timing_arrival(&stream,229000);
+    assert(stream.reports==4 && stream.pauses==1 && stream.gaps.count==2);
+    assert(stream.gaps.sum==28000 && stream.gaps.max==20000 && stream.gaps.over15==1);
+    setup();input_event_t e={.type=INPUT,.source=0,.queued_at=now_us-4000,.input={.mouse=true,.x=5}};
+    fail_notify[0]=true;process_input(&e);
+    assert(mouse_queue_delay.max==4000 && connections[0].notify_submit_failures==1);
+    assert(!connections[0].mouse_submit.reports && connections[0].mouse_oldest_at==e.queued_at);
+    now_us+=6000;fail_notify[0]=false;flush_state(&connections[0]);
+    assert(connections[0].mouse_submit.reports==1 && connections[0].mouse_submit_age.max==10000);
+    assert(connections[0].mouse_oldest_at==0);
+    run_command("timing reset");assert(!mouse_queue_delay.count && !connections[0].mouse_submit.reports);
+}
 int main(int argc,char **argv)
 {
     if(argc>1 && !strcmp(argv[1],"timeout")) delayed_disconnect();
-    else { saved_key_connection();early_authentication();interval_fallback();inactive_sleep();selected_sleep();retry_disconnect();active_priority();
+    else { advertising_privacy();mouse_timing();saved_key_connection();early_authentication();interval_fallback();inactive_sleep();selected_sleep();retry_disconnect();active_priority();
            suspended_waiting_release();keyboard_switch_from_sleep();selected_failure_can_switch();profile_switching();lock_leds();identity_inspection();name_inspection(); }
     puts("BLE standby/selected sleep, reconnect, release timeout and disconnect retry tests passed");
 }
