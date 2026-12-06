@@ -99,18 +99,16 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
 ASAN_OPTIONS=detect_leaks=0 /tmp/test-hid-led
 ```
 
-B OS별 키 저장 및 순차 인증 테스트:
+A/B 공통 OS별 키 저장 및 순차 인증 테스트:
 
 ```sh
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
-  -I test/tests/stubs -I test/main test/tests/test_b_os_bonds.c -o /tmp/test-b-os-bonds
-ASAN_OPTIONS=detect_leaks=0 /tmp/test-b-os-bonds
+  -I test/tests/stubs -I test/main test/tests/test_os_bonds.c -o /tmp/test-os-bonds
+ASAN_OPTIONS=detect_leaks=0 /tmp/test-os-bonds
 ```
 
-등록 시 조기 LTK 요청의 보관·취소·재생 테스트:
-
-```sh
-cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
-  -I test/tests/stubs -I test/main test/tests/test_b_auth_gate.c -o /tmp/test-b-auth-gate
-ASAN_OPTIONS=detect_leaks=0 /tmp/test-b-auth-gate
-```
+기존 A 단일 키/B의 두 키 이전, A/B 독립 실패 기록, 양방향 OS 전환, 마지막 성공 키의
+재부팅 후 복원, 인증 후 저장, 등록 취소·저장 실패, 명시적 공간 교체, 슬롯별 삭제를
+검증합니다. BLE 이벤트 테스트는 A/B 모두 이름 조회 전에 인증을 시작하며, 이름 응답의
+실패·시간 초과가 연결을 종료하지 않는지 확인합니다. 이전 이름 기반 LTK 지연 래퍼와
+그 테스트는 공통 키 저장 경로로 대체했습니다.

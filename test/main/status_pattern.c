@@ -17,9 +17,16 @@ void status_pattern_rgb(status_pattern_t p, uint32_t elapsed_ms,
         rgb[2] = 0;
         return;
     }
+    if (p.mode == STATUS_USB_CHECK) {
+        bool on = elapsed_ms % 500 < 250;
+        rgb[0] = on ? brightness : 0;
+        rgb[1] = on ? brightness / 2 : 0;
+        rgb[2] = 0;
+        return;
+    }
     uint32_t period = p.mode == STATUS_PAIRING ? 250 : p.mode == STATUS_READY ? 1000 : 2000;
     uint32_t on_time = p.mode == STATUS_PAIRING ? 125 : p.mode == STATUS_READY ? 500 : 100;
-    bool on = p.mode != STATUS_NONE && elapsed_ms % period < on_time;
+    bool on = p.mode == STATUS_READY || (p.mode != STATUS_NONE && elapsed_ms % period < on_time);
     rgb[0] = p.mode == STATUS_NONE ? brightness : 0;
     rgb[1] = on && p.slot == 0 ? brightness : 0; // A: green
     rgb[2] = on && p.slot == 1 ? brightness : 0; // B: blue

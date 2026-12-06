@@ -3,20 +3,15 @@
 #include <stdlib.h>
 
 static unsigned trial_failures, trial_successes;
-bool b_os_bonds_prepare(const ble_addr_t *a) { (void)a;return true; }
-void b_os_bonds_failed(int r) { (void)r;++trial_failures; }
-void b_os_bonds_success(void) { ++trial_successes; }
-void b_os_bonds_retry(void) {}
-static bool managed_b, mock_encrypted=true, mock_bonded=true;
-void b_auth_gate_begin(uint16_t h) { (void)h; }
-void b_auth_gate_cancel(uint16_t h) { (void)h; }
-void b_auth_gate_reset(void) {}
-bool b_auth_gate_resume(uint16_t h) { (void)h;return false; }
-bool b_os_bonds_ready(const ble_addr_t *a) { (void)a; return true; }
-bool b_os_bonds_managed(const ble_addr_t *a) { (void)a; return managed_b; }
-void b_os_bonds_begin(const ble_addr_t *a) { (void)a; }
-bool b_os_bonds_select(const ble_addr_t *a,const char *n,bool e) { (void)a;(void)n;(void)e;return true; }
-esp_err_t b_os_bonds_forget(void) { return ESP_OK; }
+static unsigned begin_slots, end_slots;
+static bool mock_encrypted=true, mock_bonded=true;
+bool os_bonds_begin(const ble_addr_t *a,unsigned slot,bool enroll,int profile) { (void)a;(void)enroll;(void)profile;begin_slots|=1u<<slot;return true; }
+void os_bonds_failed(unsigned slot,int r) { (void)slot;(void)r;++trial_failures; }
+bool os_bonds_success(const ble_addr_t *a) { (void)a;++trial_successes;return true; }
+void os_bonds_retry(void) {}
+void os_bonds_end(unsigned slot) { end_slots|=1u<<slot; }
+bool os_bonds_ready(const ble_addr_t *a) { (void)a;return true; }
+esp_err_t os_bonds_forget(const ble_addr_t *a) { (void)a;return ESP_OK; }
 static int64_t now_us;
 static unsigned selected_profile, profile_saves, reboots;
 static bool profile_save_fail;
@@ -28,7 +23,7 @@ int ble_gattc_read_by_uuid(uint16_t h,uint16_t first,uint16_t last,const ble_uui
     int (*cb)(uint16_t,const struct ble_gatt_error *,struct ble_gatt_attr *,void *),void *arg)
 { (void)h;(void)uuid;(void)cb;(void)arg;assert(first==1 && last==0xffff);return name_submit_rc; }
 int ble_store_read_peer_sec(const struct ble_store_key_sec *key,struct ble_store_value_sec *value)
-{ (void)value;assert(key->peer_addr.type==1 && key->peer_addr.val[0]==42);++metadata_reads;return BLE_HS_ENOENT; }
+{ (void)value;assert((key->peer_addr.type==1 && key->peer_addr.val[0]==42) || (key->peer_addr.type==0 && key->peer_addr.val[0]==0));++metadata_reads;return BLE_HS_ENOENT; }
 unsigned os_profile_active(void) { return selected_profile; }
 const char *os_profile_name(void) { return selected_profile ? "Windows" : "Ubuntu"; }
 esp_err_t os_profile_select(unsigned p) { if(profile_save_fail)return ESP_FAIL; selected_profile=p; ++profile_saves; return ESP_OK; }
@@ -90,7 +85,7 @@ static void setup(void)
 {
     adv_active=false;adv_starts=adv_stops=0;advertising_mode=-1;advertising_retry_at=0;
     memset(mouse_rx,0,sizeof(mouse_rx));memset(&mouse_queue_delay,0,sizeof(mouse_queue_delay));
-    trial_failures=trial_successes=0;managed_b=false;mock_encrypted=mock_bonded=true;
+    trial_failures=trial_successes=0;begin_slots=end_slots=0;mock_encrypted=mock_bonded=true;
     name_submit_rc=0;security_starts=0;gap_rc=0;l2cap_rc=0;gap_calls=l2cap_calls=0;interval=12;
     profile_pending=-1;selected_profile=0;profile_saves=0;reboots=0;profile_save_fail=false;
     memset(connections,0,sizeof(connections));
@@ -276,7 +271,7 @@ static void identity_inspection(void)
     peers[1]=(peer_t){.valid=1,.slot=1,.type=1,.address={42}};
     unsigned before=metadata_reads;
     run_command("os inspect");
-    assert(metadata_reads==before+1 && profile_pending==-1 && profile_saves==0 && reboots==0);
+    assert(metadata_reads==before+2 && profile_pending==-1 && profile_saves==0 && reboots==0);
     assert(peers[0].valid && peers[1].address[0]==42);
 }
 static void name_inspection(void)
@@ -288,47 +283,63 @@ static void name_inspection(void)
     uint32_t token=c->name_token;
     name_read_done(1,&error,&attr,(void *)(uintptr_t)(token+1));assert(c->name_pending);
     name_read_done(1,&error,&attr,(void *)(uintptr_t)token);
-    assert(!c->name_pending && security_starts==1 && !strcmp(c->peer_name,"DESKTOP-36CBTO9"));
-    name_read_done(1,&error,&attr,(void *)(uintptr_t)token);assert(security_starts==1);
+    assert(!c->name_pending && security_starts==0 && !strcmp(c->peer_name,"DESKTOP-36CBTO9"));
+    name_read_done(1,&error,&attr,(void *)(uintptr_t)token);assert(security_starts==0);
     probe_name(c);now_us+=2000000;service_connection(c);
-    assert(!c->name_pending && security_starts==2);
-    name_submit_rc=1;probe_name(c);assert(!c->name_pending && security_starts==3);
+    assert(!c->name_pending && security_starts==0);
+    name_submit_rc=1;probe_name(c);assert(!c->name_pending && security_starts==0);
 }
-static void early_authentication(void)
+static void both_slots_authenticate_without_names(void)
 {
-    setup();managed_b=true;mock_encrypted=mock_bonded=false;
-    connection_t *c=&connections[1];c->encrypted=c->bonded=false;
-    probe_name(c);
-    struct ble_gap_event event={.type=BLE_GAP_EVENT_ENC_CHANGE,.enc_change={.conn_handle=1,.status=5}};
-    gap_event(&event,NULL);
-    assert(c->name_pending && !c->disconnecting && !ready(1) && terminate_calls==0);
-    struct os_mbuf data={.length=3,.data="jsy"};
-    struct ble_gatt_attr attr={.om=&data};struct ble_gatt_error error={0};
-    name_read_done(1,&error,&attr,(void *)(uintptr_t)c->name_token);
-    assert(!c->name_pending && security_starts==1 && !c->disconnecting && !ready(1));
-    // A genuinely successful early event is revalidated after name completes.
-    setup();managed_b=true;c=&connections[1];c->encrypted=c->bonded=false;
-    peers[0]=(peer_t){.valid=1,.slot=1};
-    probe_name(c);event.enc_change.status=0;gap_event(&event,NULL);
-    assert(!ready(1));
-    name_read_done(1,&error,&attr,(void *)(uintptr_t)c->name_token);
-    assert(c->encrypted && c->bonded && !c->disconnecting && security_starts==0);
+    for(unsigned slot=0;slot<2;++slot) {
+        setup();
+        for(unsigned i=0;i<CONNECTIONS;++i) connections[i].handle=NO_HANDLE;
+        peers[0]=(peer_t){.valid=1,.slot=slot};
+        struct ble_gap_event event={.type=BLE_GAP_EVENT_CONNECT,.connect={.conn_handle=slot}};
+        gap_event(&event,NULL);
+        connection_t *c=by_handle(slot);
+        assert(c && c->slot==(int)slot && c->bond_trial && !c->name_pending);
+        assert(begin_slots==(1u<<slot) && security_starts==1);
+        event=(struct ble_gap_event){.type=BLE_GAP_EVENT_ENC_CHANGE,.enc_change={.conn_handle=slot}};
+        gap_event(&event,NULL);
+        assert(c->encrypted && c->name_pending && trial_successes==1);
+        // Missing name response cannot delay or undo authentication on either slot.
+        now_us+=2000000;service_connection(c);
+        assert(!c->name_pending && c->encrypted && !c->disconnecting && security_starts==1);
+        disconnected(slot);assert(end_slots==(1u<<slot));
+    }
 }
 static void saved_key_connection(void)
 {
-    setup();managed_b=true;mock_encrypted=mock_bonded=false;
+    setup();mock_encrypted=mock_bonded=false;
     connection_t *c=&connections[1];c->encrypted=c->bonded=false;c->bond_trial=true;
     // Normal reconnection has no name prerequisite and no enrollment.
     start_security(c);assert(security_starts==1 && !c->disconnecting);
     struct ble_gap_event e={.type=BLE_GAP_EVENT_ENC_CHANGE,.enc_change={.conn_handle=1,.status=0x23d}};
     gap_event(&e,NULL);assert(c->disconnecting && trial_failures==1);
-    setup();managed_b=true;c=&connections[1];c->encrypted=c->bonded=false;c->bond_trial=true;
+    setup();c=&connections[1];c->encrypted=c->bonded=false;c->bond_trial=true;
     peers[0]=(peer_t){.valid=1,.slot=1};e.enc_change.status=0;
     gap_event(&e,NULL);assert(c->encrypted && c->bonded && c->name_pending && trial_successes==1);
     int starts=security_starts;
     struct ble_gatt_error error={.status=1};
     name_read_done(1,&error,NULL,(void *)(uintptr_t)c->name_token);
     assert(c->encrypted && !c->disconnecting && security_starts==starts); // Diagnostic failure cannot tear down working auth.
+}
+static void enrollment_commands_and_late_events(void)
+{
+    setup();run_command("pair a 2");assert(pairing_slot==0 && pairing_profile==1);
+    run_command("pair b 1");assert(pairing_slot==1 && pairing_profile==0);
+    run_command("pair a");assert(pairing_slot==0 && pairing_profile==-1);
+    // Canceled enrollment must not commit even for an already-known identity.
+    setup();peers[0]=(peer_t){.valid=1,.slot=0};
+    connection_t *c=&connections[0];c->encrypted=c->bonded=false;c->pairing_candidate=true;
+    pairing_slot=-1;
+    struct ble_gap_event event={.type=BLE_GAP_EVENT_ENC_CHANGE,.enc_change={.conn_handle=0}};
+    gap_event(&event,NULL);assert(c->disconnecting && !trial_successes);
+    // Forget's disconnect cannot be reversed by a queued authentication event.
+    setup();peers[0]=(peer_t){.valid=1,.slot=0};
+    c=&connections[0];c->encrypted=c->bonded=false;disconnect(c);
+    gap_event(&event,NULL);assert(c->disconnecting && !c->encrypted && !trial_successes);
 }
 static void interval_fallback(void)
 {
@@ -381,7 +392,7 @@ static void mouse_timing(void)
 int main(int argc,char **argv)
 {
     if(argc>1 && !strcmp(argv[1],"timeout")) delayed_disconnect();
-    else { advertising_privacy();mouse_timing();saved_key_connection();early_authentication();interval_fallback();inactive_sleep();selected_sleep();retry_disconnect();active_priority();
+    else { advertising_privacy();mouse_timing();saved_key_connection();both_slots_authenticate_without_names();enrollment_commands_and_late_events();interval_fallback();inactive_sleep();selected_sleep();retry_disconnect();active_priority();
            suspended_waiting_release();keyboard_switch_from_sleep();selected_failure_can_switch();profile_switching();lock_leds();identity_inspection();name_inspection(); }
     puts("BLE standby/selected sleep, reconnect, release timeout and disconnect retry tests passed");
 }

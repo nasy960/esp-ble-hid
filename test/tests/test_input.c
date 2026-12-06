@@ -182,8 +182,16 @@ static void led_tests(void)
     status_pattern_t p=status_pattern_select(0,true,-1,false);
     assert(p.mode==STATUS_READY && p.slot==0);
     status_pattern_rgb(p,0,8,rgb); assert(rgb[0]==0 && rgb[2]==0 && rgb[1]==8);
-    status_pattern_rgb(p,500,8,rgb); assert(!(rgb[0]|rgb[2]|rgb[1]));
+    status_pattern_rgb(p,500,8,rgb); assert(rgb[1]==8 && !rgb[0] && !rgb[2]);
     status_pattern_rgb(p,1000,8,rgb); assert(rgb[1]==8);
+    p=status_pattern_select(1,true,-1,false);
+    status_pattern_rgb(p,9999,8,rgb); assert(rgb[2]==8 && !rgb[0] && !rgb[1]);
+    p=(status_pattern_t){.mode=STATUS_USB_CHECK};
+    status_pattern_rgb(p,0,2,rgb); assert(rgb[0]==2 && rgb[1]==1 && !rgb[2]);
+    status_pattern_rgb(p,249,2,rgb); assert(rgb[0]==2 && rgb[1]==1);
+    status_pattern_rgb(p,250,2,rgb); assert(!(rgb[0]|rgb[1]|rgb[2]));
+    status_pattern_rgb(p,500,2,rgb); assert(rgb[0]==2 && rgb[1]==1);
+    status_pattern_rgb(p,0,0,rgb); assert(!(rgb[0]|rgb[1]|rgb[2]));
     // Pairing B overrides selected A and no USB devices; retain B's blue color.
     p=status_pattern_select(0,true,1,true); assert(p.mode==STATUS_PAIRING && p.slot==1);
     status_pattern_rgb(p,0,8,rgb); assert(rgb[2]==8 && rgb[0]==0 && rgb[1]==0);

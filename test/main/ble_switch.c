@@ -4,8 +4,7 @@
 #include "ble_report_map.h"
 #include "status_led.h"
 #include "os_profile.h"
-#include "b_os_bonds.h"
-#include "b_auth_gate.h"
+#include "os_bonds.h"
 #include "esp_system.h"
 #include "psa/crypto.h"
 #include "mouse_pending.h"
@@ -52,6 +51,7 @@ static timing_samples_t mouse_queue_delay;
 static atomic_uchar selected_leds;
 uint8_t ble_switch_leds(void) { return atomic_load(&selected_leds); }
 static int pairing_slot = -1;
+static int pairing_profile = -1; // Auto append, or explicit key 1/2 during enrollment only.
 static bool reset_pending;
 static int profile_pending = -1;
 static int64_t profile_deadline;
@@ -287,7 +287,6 @@ static void disconnect(connection_t *c)
 {
     if (!c || c->handle == NO_HANDLE) return;
     if (!c->disconnecting) {
-        b_auth_gate_cancel(c->handle);
         neutralize(c);
         c->disconnecting = true;
         c->switch_release = false;
@@ -369,13 +368,6 @@ static void request_fast_connection(connection_t *c)
 }
 static void start_security(connection_t *c)
 {
-    struct ble_gap_conn_desc desc;
-    if (c->slot == 1 && !c->bond_trial && !ble_gap_conn_find(c->handle, &desc) &&
-        !b_os_bonds_select(&desc.peer_id_addr, c->peer_name, enrolling() && pairing_slot == 1)) {
-        ESP_LOGW(TAG, "PC B OS name unavailable/unknown; leaving both OS bonds unchanged");
-        disconnect(c); return;
-    }
-    if (b_auth_gate_resume(c->handle)) return;
     int rc = ble_gap_security_initiate(c->handle);
     if (rc && rc != BLE_HS_EALREADY) {
         ESP_LOGW(TAG, "Security start rc=%d", rc);
@@ -396,17 +388,9 @@ static int name_read_done(uint16_t handle, const struct ble_gatt_error *error,
             for(size_t i=0;i<length;++i)
                 if((unsigned char)c->peer_name[i]<32 || c->peer_name[i]==127) c->peer_name[i]='?';
             c->peer_name[length]=0;
-            ESP_LOGI(TAG,"PC B remote Device Name='%s' encrypted_at_reply=%d (%s)",c->peer_name,c->encrypted,c->bond_trial ? "diagnostic" : "enrollment selector");
+            ESP_LOGI(TAG,"PC %c remote Device Name='%s' encrypted_at_reply=%d (diagnostic)",'A'+c->slot,c->peer_name,c->encrypted);
         }
-    } else ESP_LOGI(TAG,"PC B Device Name unavailable status=%d; continuing normal authentication",error->status);
-    if (c->bond_trial) return 0; // Post-authentication name is diagnostic only.
-    struct ble_gap_conn_desc desc;
-    if (!ble_gap_conn_find(handle,&desc) && desc.sec_state.encrypted && desc.sec_state.bonded) {
-        struct ble_gap_event done={.type=BLE_GAP_EVENT_ENC_CHANGE};
-        done.enc_change.conn_handle=handle;
-        b_auth_gate_cancel(handle);
-        gap_event(&done,NULL);
-    } else if (!c->encrypted) start_security(c);
+    } else ESP_LOGI(TAG,"PC %c Device Name unavailable status=%d (diagnostic)",'A'+c->slot,error->status);
     return 0;
 }
 static void probe_name(connection_t *c)
@@ -417,14 +401,13 @@ static void probe_name(connection_t *c)
     struct ble_gap_conn_desc desc;
     if(!ble_gap_conn_find(c->handle,&desc)) {
         const ble_addr_t *a=&desc.peer_ota_addr;
-        ESP_LOGI(TAG,"PC B name probe: connection address type=%u %02X:%02X:%02X:%02X:%02X:%02X",
-                 a->type,a->val[5],a->val[4],a->val[3],a->val[2],a->val[1],a->val[0]);
+        ESP_LOGI(TAG,"PC %c name probe: connection address type=%u %02X:%02X:%02X:%02X:%02X:%02X",
+                 'A'+c->slot,a->type,a->val[5],a->val[4],a->val[3],a->val[2],a->val[1],a->val[0]);
     }
     int rc=ble_gattc_read_by_uuid(c->handle,1,0xffff,&name_uuid.u,name_read_done,(void *)(uintptr_t)c->name_token);
     if(rc) {
         c->name_pending=false;
-        ESP_LOGI(TAG,"PC B Device Name request rc=%d; continuing normal authentication",rc);
-        start_security(c);
+        ESP_LOGI(TAG,"PC %c Device Name request rc=%d (diagnostic)",'A'+c->slot,rc);
     }
 }
 static int gap_event(struct ble_gap_event *event, void *arg)
@@ -453,50 +436,40 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         neutralize(c);
         ESP_LOGI(TAG, "PC %c connected, handle=%u; waiting for encryption and HID subscriptions", 'A'+slot, c->handle);
         log_connection(c);
-        if (slot == 1) {
-            b_os_bonds_begin(&desc.peer_id_addr);
-            if (b_os_bonds_managed(&desc.peer_id_addr) && !(enrolling() && pairing_slot==1)) {
-                c->bond_trial=true;
-                if (!b_os_bonds_prepare(&desc.peer_id_addr)) { disconnect(c); return 0; }
-                start_security(c);
-            } else {
-                if (b_os_bonds_managed(&desc.peer_id_addr)) b_auth_gate_begin(c->handle);
-                probe_name(c);
-            }
+        c->bond_trial=!c->pairing_candidate;
+        if (!os_bonds_begin(&desc.peer_id_addr,slot,c->pairing_candidate,pairing_profile)) {
+            disconnect(c); return 0;
         }
-        else start_security(c);
+        start_security(c);
         return 0;
     case BLE_GAP_EVENT_ENC_CHANGE:
         c = by_handle(event->enc_change.conn_handle);
         if (!c || c->disconnecting || ble_gap_conn_find(c->handle, &desc)) return 0;
         if (reset_pending || profile_pending >= 0) { disconnect(c); return 0; }
-        if (c->slot == 1 && !c->bond_trial && b_os_bonds_managed(&desc.peer_id_addr) && c->name_pending) {
-            ESP_LOGW(TAG,"PC B authentication event before name: status=%d encrypted=%d bonded=%d; waiting for name",event->enc_change.status,desc.sec_state.encrypted,desc.sec_state.bonded);
-            return 0;
-        }
-        if (c->slot == 1 && !c->bond_trial && b_os_bonds_managed(&desc.peer_id_addr) &&
-            (!b_os_bonds_select(&desc.peer_id_addr,c->peer_name,enrolling() && pairing_slot==1))) {
-            ESP_LOGW(TAG,"PC B OS identity unavailable; refusing unknown credentials");
+        if(c->pairing_candidate && (!enrolling() || pairing_slot!=c->slot)) {
             disconnect(c); return 0;
         }
         if (event->enc_change.status || !desc.sec_state.encrypted || !desc.sec_state.bonded) {
-            if (c->bond_trial) b_os_bonds_failed(event->enc_change.status);
+            if (c->bond_trial) os_bonds_failed(c->slot,event->enc_change.status);
             ESP_LOGW(TAG, "PC encryption/bond failed status=%d; saved keys retained",event->enc_change.status);
             disconnect(c); return 0;
         }
-        if (c->slot==1 && !b_os_bonds_ready(&desc.peer_id_addr)) {
-            ESP_LOGW(TAG,"PC B OS bond not saved; use pair b and pair this OS again");
+        if (!os_bonds_ready(&desc.peer_id_addr)) {
+            ESP_LOGW(TAG,"PC %c OS bond not available; enroll this OS again",'A'+c->slot);
             disconnect(c); return 0;
         }
         peer = find_peer(&desc.peer_id_addr);
         if (peer < 0 && (!enrolling() || pairing_slot != c->slot)) { disconnect(c); return 0; }
         if (peer >= 0 && peers[peer].slot != c->slot) { disconnect(c); return 0; }
+        if (!os_bonds_success(&desc.peer_id_addr)) {
+            ESP_LOGE(TAG,"PC %c OS key commit failed; refusing ready state",'A'+c->slot);
+            disconnect(c); return 0;
+        }
         if (!save_peer(&desc.peer_id_addr, c->slot)) { disconnect(c); return 0; }
         c->encrypted = c->bonded = true;
-        if (c->slot==1 && b_os_bonds_managed(&desc.peer_id_addr)) b_os_bonds_success();
         neutralize(c); block_selected_held(c);
         ESP_LOGI(TAG, "PC %c bonded and encrypted (handle=%u)", 'A'+c->slot, c->handle);
-        if (c->bond_trial) probe_name(c);
+        probe_name(c);
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
         c = by_handle(event->subscribe.conn_handle);
@@ -512,10 +485,10 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_DISCONNECT:
         c = by_handle(event->disconnect.conn.conn_handle);
-        b_auth_gate_cancel(event->disconnect.conn.conn_handle);
         if (c) {
-            if (c->bond_trial && !c->encrypted) b_os_bonds_failed(event->disconnect.reason);
+            if (c->bond_trial && !c->encrypted) os_bonds_failed(c->slot,event->disconnect.reason);
             ESP_LOGI(TAG, "PC %c disconnected reason=%d", c->slot >= 0 ? 'A'+c->slot : '?', event->disconnect.reason);
+            if(c->slot>=0) os_bonds_end(c->slot);
             block_selected_held(c);
             memset(c, 0, sizeof(*c)); c->handle = NO_HANDLE; c->slot = -1;
         }
@@ -632,7 +605,8 @@ static void switch_to(unsigned target)
 static void begin_pairing(unsigned slot)
 {
     if (reset_pending) return;
-    if(slot==1) b_os_bonds_retry();
+    os_bonds_retry();
+    pairing_profile=-1;
     pairing_slot = slot;
     pairing_deadline = esp_timer_get_time() + 120000000;
     input_router_block_held(&router);
@@ -673,6 +647,12 @@ static void finish_reset(void)
     // Wait for disconnect callbacks so an in-flight pairing cannot restore a bond.
     for (unsigned i = 0; i < CONNECTIONS; ++i)
         if (connections[i].handle != NO_HANDLE) return;
+    for (unsigned i=0;i<PEERS_MAX;++i) if(peers[i].valid) {
+        ble_addr_t address={.type=peers[i].type};memcpy(address.val,peers[i].address,6);
+        if(os_bonds_forget(&address)!=ESP_OK) {
+            reset_pending=false;ESP_LOGE(TAG,"Clearing OS bonds failed; retry reset");return;
+        }
+    }
     int rc = ble_store_clear();
     if (rc) {
         ESP_LOGE(TAG, "Clearing Bluetooth bonds failed rc=%d; retry reset shortcut", rc);
@@ -687,7 +667,6 @@ static void finish_reset(void)
         reset_pending = false;
         return;
     }
-    if (b_os_bonds_forget() != ESP_OK) { reset_pending=false; ESP_LOGE(TAG,"Clearing B OS bonds failed; retry reset"); return; }
     memset(peers, 0, sizeof(peers));
     input_router_select(&router, 0);
     reset_pending = false;
@@ -734,15 +713,16 @@ static void log_identity_address(const char *label, const ble_addr_t *addr)
 }
 static void inspect_os_identity(void)
 {
-    ESP_LOGI(TAG, "OS identity inspection: profile=%s; fingerprints are SHA256 prefixes, no raw keys", os_profile_name());
-    for (unsigned i=0;i<PEERS_MAX;++i) if(peers[i].valid && peers[i].slot==1) {
+    ESP_LOGI(TAG, "OS identity inspection: A/B saved-key authentication; no raw keys");
+    for (unsigned i=0;i<PEERS_MAX;++i) if(peers[i].valid) {
         struct ble_store_key_sec key={0};
         key.peer_addr.type=peers[i].type;
         memcpy(key.peer_addr.val,peers[i].address,6);
-        log_identity_address("B saved identity", &key.peer_addr);
+        char label[32];snprintf(label,sizeof(label),"%c saved identity",'A'+peers[i].slot);
+        log_identity_address(label,&key.peer_addr);
         struct ble_store_value_sec value={0};
         int rc=ble_store_read_peer_sec(&key,&value);
-        if(rc) { ESP_LOGW(TAG, "B security metadata unavailable rc=%d",rc); continue; }
+        if(rc) { ESP_LOGW(TAG, "PC %c security metadata unavailable rc=%d",'A'+peers[i].slot,rc); continue; }
         char fingerprint[33]="unavailable";
         if(value.irk_present) {
             uint8_t digest[32]; size_t length=0;
@@ -751,19 +731,20 @@ static void inspect_os_identity(void)
                 for(unsigned j=0;j<16;++j) snprintf(fingerprint+2*j,3,"%02X",digest[j]);
             }
         }
-        ESP_LOGI(TAG,"B security sc=%u irk_present=%u irk_fingerprint=%s",
-                 value.sc,value.irk_present,value.irk_present ? fingerprint : "none");
+        ESP_LOGI(TAG,"PC %c security sc=%u irk_present=%u irk_fingerprint=%s",
+                 'A'+peers[i].slot,value.sc,value.irk_present,value.irk_present ? fingerprint : "none");
         memset(&value,0,sizeof(value));
     }
-    connection_t *c=by_slot(1);
-    struct ble_gap_conn_desc desc;
-    if(c && !ble_gap_conn_find(c->handle,&desc)) {
-        ESP_LOGI(TAG,"B remote_name=%s name_pending=%d",c->peer_name[0] ? c->peer_name : "(unavailable)",c->name_pending);
-        log_identity_address("B connected identity",&desc.peer_id_addr);
-        log_identity_address("B connection address",&desc.peer_ota_addr);
-        bool rpa=desc.peer_ota_addr.type==BLE_ADDR_RANDOM && (desc.peer_ota_addr.val[5]&0xc0)==0x40;
-        ESP_LOGI(TAG,"B connection uses_rpa=%d encrypted=%d bonded=%d",rpa,desc.sec_state.encrypted,desc.sec_state.bonded);
-    } else ESP_LOGI(TAG,"B not connected; connection address unavailable");
+    for(unsigned slot=0;slot<2;++slot) {
+        connection_t *c=by_slot(slot);
+        struct ble_gap_conn_desc desc;
+        if(c && !ble_gap_conn_find(c->handle,&desc)) {
+            ESP_LOGI(TAG,"PC %c remote_name=%s name_pending=%d encrypted=%d bonded=%d",
+                'A'+slot,c->peer_name[0]?c->peer_name:"(unavailable)",c->name_pending,desc.sec_state.encrypted,desc.sec_state.bonded);
+            log_identity_address("Connected identity",&desc.peer_id_addr);
+            log_identity_address("Connection address",&desc.peer_ota_addr);
+        } else ESP_LOGI(TAG,"PC %c not connected",'A'+slot);
+    }
 }
 static void print_timing(const char *label,const timing_samples_t *t)
 {
@@ -783,8 +764,8 @@ static void run_command(const char *line)
         ESP_LOGI(TAG,"Mouse timing counters reset; move mouse then run status");return;
     }
     if (!strcmp(line,"os retry")) {
-        b_os_bonds_retry();
-        ESP_LOGI(TAG,"B saved-key retry enabled; reconnect B, no bonds deleted");
+        os_bonds_retry();
+        ESP_LOGI(TAG,"A/B saved-key retry enabled; reconnect the PC, no bonds deleted");
         return;
     }
     if (!strcmp(line, "os ubuntu") || !strcmp(line, "os windows")) {
@@ -793,17 +774,25 @@ static void run_command(const char *line)
     }
     if (profile_pending >= 0) return;
     if (!strcmp(line, "os inspect")) { inspect_os_identity(); return; }
-    if (!strcmp(line, "pair a") || !strcmp(line, "pair b")) {
+    if (!strcmp(line,"pair a 1") || !strcmp(line,"pair a 2") ||
+        !strcmp(line,"pair b 1") || !strcmp(line,"pair b 2")) {
+        begin_pairing(line[5]=='a'?0:1);pairing_profile=line[7]-'1';
+    } else if (!strcmp(line, "pair a") || !strcmp(line, "pair b")) {
         begin_pairing(line[5] == 'a' ? 0 : 1);
     } else if (!strcmp(line, "pair off")) {
         cancel_pairing();
     } else if (!strcmp(line, "forget a") || !strcmp(line, "forget b")) {
-        if (!strcmp(line,"forget b") && b_os_bonds_forget()!=ESP_OK) { ESP_LOGE(TAG,"Clearing B OS bonds failed"); return; }
         unsigned slot = line[7] == 'a' ? 0 : 1;
-        disconnect(by_slot(slot));
+        connection_t *forgotten=by_slot(slot);
+        if(pairing_slot==(int)slot) pairing_slot=-1;
+        if(forgotten) forgotten->pairing_candidate=false;
+        disconnect(forgotten);
         for (unsigned i = 0; i < PEERS_MAX; ++i) if (peers[i].valid && peers[i].slot == slot) {
             ble_addr_t address = {.type=peers[i].type};
             memcpy(address.val, peers[i].address, 6);
+            if(os_bonds_forget(&address)!=ESP_OK) {
+                ESP_LOGE(TAG,"Could not clear OS keys for identity %u",i);continue;
+            }
             int rc = ble_store_util_delete_peer(&address);
             if (rc && rc != BLE_HS_ENOENT) {
                 ESP_LOGW(TAG, "Could not remove bond %u rc=%d", i, rc);
@@ -818,7 +807,7 @@ static void run_command(const char *line)
     } else if (!strcmp(line, "a") || !strcmp(line, "b")) {
         switch_to(line[0] == 'a' ? 0 : 1);
     } else if (!strcmp(line, "status")) {
-        ESP_LOGI(TAG, "Legacy storage bank=%u; B OS keys selected by saved-key authentication", os_profile_active());
+        ESP_LOGI(TAG, "Legacy storage bank=%u; A/B OS keys selected by saved-key authentication", os_profile_active());
         ESP_LOGI(TAG, "Selected=%c A-ready=%d B-ready=%d pairing=%c", 'A'+router.target,
                  ready(0), ready(1), enrolling() ? 'A'+pairing_slot : '-');
         portENTER_CRITICAL(&overflow_lock);
@@ -856,7 +845,7 @@ static void run_command(const char *line)
         for (unsigned i = 0; i < PEERS_MAX; ++i) if (peers[i].valid)
             ESP_LOGI(TAG, "Saved identity %u -> PC %c", i, 'A'+peers[i].slot);
     } else {
-        ESP_LOGI(TAG, "Commands: timing reset | os retry | os inspect | os ubuntu | os windows | pair a | pair b | pair off | a | b | status | forget a | forget b | help");
+        ESP_LOGI(TAG, "Commands: timing reset | os retry | os inspect | os ubuntu | os windows | pair a [1|2] | pair b [1|2] | pair off | a | b | status | forget a | forget b | help");
         ESP_LOGI(TAG, "Mouse button %d or Ctrl+Alt+F12 switches PCs. Register each OS to its PC slot.", CONFIG_INPUT_SWITCH_BUTTON);
         ESP_LOGI(TAG, "Ctrl+Alt+Shift+Left/Right enrolls A/B; Ctrl+Alt+Shift+Down cancels pairing.");
         ESP_LOGI(TAG, "Hold Ctrl+Alt+Shift+Backspace for 3 seconds to erase all A/B registrations.");
@@ -947,8 +936,7 @@ static void service_connection(connection_t *c)
     if (c->disconnecting) { disconnect(c); return; }
     if(c->name_pending && esp_timer_get_time() >= c->name_deadline) {
         c->name_pending=false;
-        ESP_LOGI(TAG,"PC B Device Name timeout; checking authentication state");
-        if(!c->encrypted) start_security(c);
+        ESP_LOGI(TAG,"PC %c Device Name timeout (diagnostic)",'A'+c->slot);
     }
     if (!c->encrypted && esp_timer_get_time() - c->connected_at > 60000000) {
         disconnect(c); return;
@@ -1003,14 +991,14 @@ static void poll(struct ble_npl_event *ev)
 }
 static void on_reset(int reason)
 {
-    b_auth_gate_reset();
+    os_bonds_end(0);os_bonds_end(1);
     ESP_LOGW(TAG, "BLE host reset reason=%d", reason);
     for (unsigned i = 0; i < CONNECTIONS; ++i) { connections[i].handle = NO_HANDLE; connections[i].slot = -1; }
     input_router_block_held(&router);
 }
 static void on_sync(void)
 {
-    b_os_bonds_install();
+    os_bonds_install();
     int rc = ble_hs_id_set_rnd(os_profile_address());
     if (!rc) rc = ble_hs_id_infer_auto(0, &own_addr_type);
     assert(rc == 0);
@@ -1025,7 +1013,7 @@ esp_err_t ble_switch_init(void)
     if (err != ESP_OK) return err; // Do not silently erase existing bonds or application NVS.
     err = os_profile_init();
     if (err != ESP_OK) return err;
-    err = b_os_bonds_init();
+    err = os_bonds_init();
     if (err != ESP_OK) return err;
     DEVICE_NAME = os_profile_name();
     err = nvs_open(os_profile_peers_namespace(), NVS_READWRITE, &peer_nvs);
@@ -1054,7 +1042,7 @@ esp_err_t ble_switch_init(void)
     if (!rc) rc = ble_gatts_add_svcs(services);
     if (rc) return ESP_FAIL;
     ble_store_config_init();
-    b_os_bonds_install();
+    os_bonds_install();
     ble_npl_event_init(&input_wakeup, poll, NULL);
     ble_npl_callout_init(&poll_timer, nimble_port_get_dflt_eventq(), poll, NULL);
     nimble_port_freertos_init(host_task);

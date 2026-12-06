@@ -21,6 +21,7 @@ static QueueHandle_t connection_queue;
 static portMUX_TYPE source_lock = portMUX_INITIALIZER_UNLOCKED;
 enum { USB_COMMAND_STATUS = 1, USB_COMMAND_RESET = 2, USB_COMMAND_AUTO_RESET = 4 };
 static unsigned usb_commands;
+static int64_t reset_started_at; // Until the first input interface is ready again.
 typedef struct {
     uint32_t callbacks, decoded, read_errors, decode_errors, transfer_errors;
     int64_t last_callback;
@@ -241,6 +242,11 @@ static void service_device(usb_input_context_t *ctx)
         if (err == ESP_OK) {
             ctx->stage = INPUT_RUNNING;
             ctx->failures = 0;
+            if (reset_started_at) {
+                ESP_LOGI(TAG, "USB root restart: first input ready after %lld ms",
+                         (long long)((esp_timer_get_time()-reset_started_at)/1000));
+                reset_started_at = 0;
+            }
             ESP_LOGI(TAG, "%s addr=%u iface=%u receiving",
                      protocol_name(ctx->params.proto), ctx->params.addr, ctx->params.iface_num);
         } else {
@@ -271,6 +277,33 @@ static void service_device(usb_input_context_t *ctx)
     } else ctx->retry_at = 0;
 }
 static int64_t no_input_since, power_on_at;
+static void watch_usb_inputs(void)
+{
+    // Aggregate composite keyboard/mouse interfaces once per physical address.
+    for (unsigned i=0; i<ROUTER_SOURCES; ++i) {
+        if (!inputs[i].in_use) continue;
+        uint8_t address = inputs[i].params.addr;
+        bool seen = false;
+        for (unsigned j=0; j<i; ++j)
+            seen |= inputs[j].in_use && inputs[j].params.addr == address;
+        if (seen) continue;
+        uint32_t reports = 0;
+        int64_t last_input = 0;
+        bool held = false, active = false;
+        portENTER_CRITICAL(&source_lock);
+        for (unsigned j=i; j<ROUTER_SOURCES; ++j) {
+            usb_input_context_t *ctx = &inputs[j];
+            if (!ctx->in_use || ctx->params.addr != address ||
+                !ctx->layout_ready || ctx->disconnected || ctx->recover) continue;
+            active = true;
+            reports += ctx->stats.callbacks;
+            held |= ctx->stats.held;
+            if (ctx->stats.last_callback > last_input) last_input = ctx->stats.last_callback;
+        }
+        portEXIT_CRITICAL(&source_lock);
+        if (active) usb_health_watch(address, last_input, reports, held);
+    }
+}
 static void service_usb_commands(void)
 {
     portENTER_CRITICAL(&source_lock);
@@ -278,29 +311,41 @@ static void service_usb_commands(void)
     usb_commands = 0;
     portEXIT_CRITICAL(&source_lock);
     if (!commands) return;
-    // Runs in app_main, the only owner of context allocation and teardown.
-    for (unsigned i = 0; i < ROUTER_SOURCES; ++i) if (inputs[i].in_use) {
-        usb_input_context_t *ctx = &inputs[i];
-        portENTER_CRITICAL(&source_lock);
-        usb_input_stats_t stats = ctx->stats;
-        bool accepting = ctx->layout_ready && !ctx->disconnected && !ctx->recover;
-        portEXIT_CRITICAL(&source_lock);
-        ESP_LOGI(TAG, "USB source=%u addr=%u iface=%u stage=%d accepting=%d callbacks=%lu decoded=%lu read_errors=%lu decode_errors=%lu transfer_errors=%lu last_callback_ms=%lld",
-                 i, ctx->params.addr, ctx->params.iface_num, ctx->stage, accepting,
-                 (unsigned long)stats.callbacks, (unsigned long)stats.decoded,
-                 (unsigned long)stats.read_errors, (unsigned long)stats.decode_errors,
-                 (unsigned long)stats.transfer_errors,
-                 stats.callbacks ? (long long)((esp_timer_get_time()-stats.last_callback)/1000) : -1LL);
+    // Explicit diagnostics remain available; automatic recovery avoids a full UART dump.
+    if (commands & (USB_COMMAND_STATUS | USB_COMMAND_RESET)) {
+        // Runs in app_main, the only owner of context allocation and teardown.
+        for (unsigned i = 0; i < ROUTER_SOURCES; ++i) if (inputs[i].in_use) {
+            usb_input_context_t *ctx = &inputs[i];
+            portENTER_CRITICAL(&source_lock);
+            usb_input_stats_t stats = ctx->stats;
+            bool accepting = ctx->layout_ready && !ctx->disconnected && !ctx->recover;
+            portEXIT_CRITICAL(&source_lock);
+            ESP_LOGI(TAG, "USB source=%u addr=%u iface=%u stage=%d accepting=%d callbacks=%lu decoded=%lu read_errors=%lu decode_errors=%lu transfer_errors=%lu last_callback_ms=%lld",
+                     i, ctx->params.addr, ctx->params.iface_num, ctx->stage, accepting,
+                     (unsigned long)stats.callbacks, (unsigned long)stats.decoded,
+                     (unsigned long)stats.read_errors, (unsigned long)stats.decode_errors,
+                     (unsigned long)stats.transfer_errors,
+                     stats.callbacks ? (long long)((esp_timer_get_time()-stats.last_callback)/1000) : -1LL);
+        }
+        ESP_LOGI(TAG, "USB status complete; root_restart_pending=%d", power_on_at != 0);
+        usb_health_status();
     }
-    ESP_LOGI(TAG, "USB status complete; root_restart_pending=%d", power_on_at != 0);
-    usb_health_status();
     if (!(commands & (USB_COMMAND_RESET | USB_COMMAND_AUTO_RESET)) || power_on_at) return;
+    if((commands & USB_COMMAND_AUTO_RESET) && !(commands & USB_COMMAND_RESET)) {
+        watch_usb_inputs();
+        if(!usb_health_confirm_reset()) {
+            ESP_LOGI(TAG,"Automatic USB root restart canceled: not all devices remain unresponsive");
+            return;
+        }
+    }
     esp_err_t err = usb_host_lib_set_root_port_power(false);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "USB root restart failed: %s", esp_err_to_name(err));
         return;
     }
+    reset_started_at = esp_timer_get_time();
     usb_health_reset_started();
+    status_led_usb_checking(false);
     for (unsigned i = 0; i < ROUTER_SOURCES; ++i) if (inputs[i].in_use) {
         portENTER_CRITICAL(&source_lock);
         inputs[i].layout_ready = false;
@@ -332,13 +377,20 @@ static void service_root_port(bool running)
     if (running) no_input_since = now;
     if (power_on_at && now >= power_on_at) {
         esp_err_t err = usb_host_lib_set_root_port_power(true);
-        if (err == ESP_OK) { power_on_at = 0; no_input_since = now; }
+        if (err == ESP_OK) {
+            power_on_at = 0; no_input_since = now;
+            if (reset_started_at)
+                ESP_LOGI(TAG, "USB root restart: port enabled after %lld ms; enumerating devices",
+                         (long long)((now-reset_started_at)/1000));
+        }
     } else if (!power_on_at && !running && now - no_input_since >= 10000000) {
         // Recover enumeration failures that occur before HID CONNECTED.
         // Never reset a hub with a working keyboard or mouse interface.
         esp_err_t err = usb_host_lib_set_root_port_power(false);
         if (err == ESP_OK) {
+            reset_started_at = now;
             usb_health_reset_started();
+            status_led_usb_checking(false);
             power_on_at = now + 500000;
             ESP_LOGW(TAG, "No usable USB input for 10 seconds; restarting root port");
         }
@@ -410,30 +462,7 @@ void app_main(void)
             running |= accepting;
 
         }
-        // Aggregate composite keyboard/mouse interfaces once per physical address.
-        for (unsigned i=0; i<ROUTER_SOURCES; ++i) {
-            if (!inputs[i].in_use) continue;
-            uint8_t address = inputs[i].params.addr;
-            bool seen = false;
-            for (unsigned j=0; j<i; ++j)
-                seen |= inputs[j].in_use && inputs[j].params.addr == address;
-            if (seen) continue;
-            uint32_t reports = 0;
-            int64_t last_input = 0;
-            bool held = false, active = false;
-            portENTER_CRITICAL(&source_lock);
-            for (unsigned j=i; j<ROUTER_SOURCES; ++j) {
-                usb_input_context_t *ctx = &inputs[j];
-                if (!ctx->in_use || ctx->params.addr != address ||
-                    !ctx->layout_ready || ctx->disconnected || ctx->recover) continue;
-                active = true;
-                reports += ctx->stats.callbacks;
-                held |= ctx->stats.held;
-                if (ctx->stats.last_callback > last_input) last_input = ctx->stats.last_callback;
-            }
-            portEXIT_CRITICAL(&source_lock);
-            if (active) usb_health_watch(address, last_input, reports, held);
-        }
+        watch_usb_inputs();
         uint8_t leds = ble_switch_leds();
         for (unsigned i=0;i<ROUTER_SOURCES;++i) {
             usb_input_context_t *ctx=&inputs[i];
@@ -451,7 +480,10 @@ void app_main(void)
             portENTER_CRITICAL(&source_lock);
             usb_commands |= USB_COMMAND_AUTO_RESET;
             portEXIT_CRITICAL(&source_lock);
+            // Revalidate and execute now, without another queue wait/setup pass.
+            service_usb_commands();
         }
+        status_led_usb_checking(usb_health_checking());
         service_root_port(running);
     }
 }

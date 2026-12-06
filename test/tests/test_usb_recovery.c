@@ -8,7 +8,13 @@ static int power_offs, power_ons;
 static bool power_off_fail;
 static size_t raw_length;
 static int forwarded;
-void usb_health_status(void) {}
+static unsigned health_watches, health_confirms;
+void usb_health_watch(uint8_t a,int64_t last,uint32_t reports,bool held)
+{ (void)a;(void)last;(void)reports;(void)held;++health_watches; }
+bool usb_health_confirm_reset(void) { ++health_confirms;return false; }
+static unsigned health_dumps;
+void usb_health_status(void) { ++health_dumps; }
+void status_led_usb_checking(bool checking) { (void)checking; }
 void usb_health_reset_started(void) {}
 static bool detach_on_protocol;
 static hid_host_device_config_t callback;
@@ -129,6 +135,11 @@ int main(void)
     assert(usb_console_command("usb status"));
     service_usb_commands();
     assert(power_offs==1 && ctx->layout_ready);
+    unsigned previous_dumps=health_dumps;
+    usb_commands=USB_COMMAND_AUTO_RESET;
+    service_usb_commands();
+    assert(health_watches && health_confirms==1 && power_offs==1 && ctx->layout_ready);
+    assert(health_dumps==previous_dumps);
     power_off_fail=true;
     assert(usb_console_command("usb reset"));
     service_usb_commands();

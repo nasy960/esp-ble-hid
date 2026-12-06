@@ -8,8 +8,10 @@
 #define IDLE_US 5000000LL
 #define FAST_IDLE_US 500000LL
 #define RATE_WINDOW_US 1000000LL
-#define CHECK_US 1000000LL
+#define CHECK_US 2000000LL // Quiet, responsive devices: fewer control requests.
+#define RECOVERY_CHECK_US 1000000LL // Suspected failure: keep recovery prompt.
 #define DEADLINE_US 500000LL
+#define FAILURE_LIMIT 3
 #define RESET_COOLDOWN_US 60000000LL
 typedef struct {
     bool used, disabled;
@@ -35,6 +37,8 @@ static const char *TAG = "usb_health";
 static usb_host_client_handle_t client;
 static health_device_t devices[HEALTH_DEVICES];
 static int64_t reset_allowed_at;
+static bool untracked[128]; // A known input device we could not open must veto whole-root recovery.
+static unsigned probe_cursor;
 
 static void health_event(const usb_host_client_event_msg_t *event, void *arg)
 {
@@ -45,7 +49,8 @@ static void health_event(const usb_host_client_event_msg_t *event, void *arg)
 }
 static void failed(health_device_t *d, int status)
 {
-    if (d->failures < 3) ++d->failures;
+    if(d->failures>=FAILURE_LIMIT) return;
+    ++d->failures;
     ESP_LOGW(TAG, "addr=%u probe failure=%u status=%d pending=%d",
              d->address, d->failures, status, d->pending);
 }
@@ -83,6 +88,7 @@ static void probe_done(usb_transfer_t *transfer)
     } else if (transfer->status != USB_TRANSFER_STATUS_CANCELED &&
                transfer->status != USB_TRANSFER_STATUS_NO_DEVICE) {
         failed(d, transfer->status);
+        d->next_probe = esp_timer_get_time()+RECOVERY_CHECK_US;
     }
 }
 esp_err_t usb_health_init(void)
@@ -95,11 +101,13 @@ esp_err_t usb_health_init(void)
 }
 void usb_health_watch(uint8_t address, int64_t last_input, uint32_t reports, bool held)
 {
-    if (!client) return;
+    if (!client || !address || address>=128) return;
+    untracked[address]=true;
     health_device_t *free_slot = NULL;
     for (unsigned i=0; i<HEALTH_DEVICES; ++i) {
         health_device_t *d = &devices[i];
-        if (d->device && d->address == address) {
+        if (d->device && !d->gone && d->address == address) {
+            untracked[address]=false;
             int64_t now = esp_timer_get_time();
             d->held = held;
             if (now - d->window_started >= RATE_WINDOW_US) {
@@ -138,6 +146,7 @@ void usb_health_watch(uint8_t address, int64_t last_input, uint32_t reports, boo
     *d = (health_device_t){.device=device, .transfer=transfer, .address=address,
                           .last_input=esp_timer_get_time(), .window_started=esp_timer_get_time(),
                           .reports=reports, .held=held};
+    untracked[address]=false;
 }
 void usb_health_leds(uint8_t address, uint8_t iface, uint8_t report_id, const uint8_t *data, size_t length)
 {
@@ -181,12 +190,36 @@ static bool send_led(health_device_t *d, int64_t now)
     }
     return false;
 }
+static bool all_devices_failed(void)
+{
+    unsigned present=0;
+    for(unsigned i=1;i<128;++i) if(untracked[i]) return false;
+    for(unsigned i=0;i<HEALTH_DEVICES;++i) {
+        const health_device_t *d=&devices[i];
+        if(!d->device || d->gone) continue;
+        ++present;
+        // Unknown, responsive and LED-only failures cannot authorize a root reset.
+        if(!d->probes || d->pending_led || d->failures<FAILURE_LIMIT) return false;
+    }
+    return present>0;
+}
+bool usb_health_checking(void)
+{
+    for(unsigned i=0;i<HEALTH_DEVICES;++i)
+        if(devices[i].device && !devices[i].gone && devices[i].failures) return true;
+    return false;
+}
+bool usb_health_confirm_reset(void)
+{
+    if(!client) return false;
+    usb_host_client_handle_events(client,0);
+    return all_devices_failed();
+}
 bool usb_health_poll(void)
 {
     if (!client) return false;
     usb_host_client_handle_events(client, 0);
     const int64_t now = esp_timer_get_time();
-    bool pending = false;
     for (unsigned i=0; i<HEALTH_DEVICES; ++i) {
         health_device_t *d = &devices[i];
         if (!d->device) continue;
@@ -199,27 +232,30 @@ bool usb_health_poll(void)
             continue;
         }
         if (d->pending) {
-            pending = true;
             if (!d->gone && now >= d->deadline) {
                 // timeout_ms is not supported by this USB stack. Observe a
                 // stuck request repeatedly without reusing/freeing its buffer.
-                failed(d, ESP_ERR_TIMEOUT);
-                d->deadline = now + CHECK_US;
+                if(!d->pending_led) failed(d, ESP_ERR_TIMEOUT);
+                else if(!d->pending_led->disabled) {
+                    d->pending_led->disabled=true;
+                    ESP_LOGW(TAG,"addr=%u LED request stalled; not evidence for USB root restart",d->address);
+                }
+                d->deadline = now + RECOVERY_CHECK_US;
             }
         }
-        if (!d->gone && d->failures >= 3 && now >= reset_allowed_at) {
-            reset_allowed_at = now + RESET_COOLDOWN_US;
-            ESP_LOGW(TAG, "addr=%u control path failed repeatedly; requesting USB root restart", d->address);
-            return true;
-        }
     }
-    if (pending) return false;
+    if(all_devices_failed() && now>=reset_allowed_at) {
+        reset_allowed_at=now+RESET_COOLDOWN_US;
+        ESP_LOGW(TAG,"All monitored USB input devices failed status checks; requesting root restart");
+        return true;
+    }
     for(unsigned i=0;i<HEALTH_DEVICES;++i)
-        if(devices[i].device && !devices[i].gone && send_led(&devices[i],now)) return false;
+        if(devices[i].device && !devices[i].gone && !devices[i].pending && send_led(&devices[i],now)) return false;
     if (now < reset_allowed_at) return false;
-    for (unsigned i=0; i<HEALTH_DEVICES; ++i) {
+    for (unsigned n=0; n<HEALTH_DEVICES; ++n) {
+        unsigned i=(probe_cursor+n)%HEALTH_DEVICES;
         health_device_t *d = &devices[i];
-        if (!d->device || d->gone || now-d->last_input < ((d->held || now < d->fast_until) ? FAST_IDLE_US : IDLE_US) || now < d->next_probe) continue;
+        if (!d->device || d->gone || d->pending || now-d->last_input < ((d->held || now < d->fast_until) ? FAST_IDLE_US : IDLE_US) || now < d->next_probe) continue;
         usb_transfer_t *t = d->transfer;
         usb_setup_packet_t *setup = (usb_setup_packet_t *)t->data_buffer;
         USB_SETUP_PACKET_INIT_GET_STATUS(setup);
@@ -238,13 +274,15 @@ bool usb_health_poll(void)
             // Local allocation/state failures do not prove device failure.
             ESP_LOGW(TAG, "addr=%u probe submit: %s (no automatic reset)", d->address, esp_err_to_name(err));
         }
-        break; // At most one control request in flight across the monitor.
+        probe_cursor=(i+1)%HEALTH_DEVICES;
+        break; // One new request per poll, at most one in flight per device.
     }
     return false;
 }
 void usb_health_reset_started(void)
 {
     reset_allowed_at = esp_timer_get_time() + RESET_COOLDOWN_US;
+    memset(untracked,0,sizeof(untracked));
     // Port teardown delivers completion and DEV_GONE asynchronously. Do not
     // free pending transfers, close handles early, or issue more requests.
     for (unsigned i=0; i<HEALTH_DEVICES; ++i)
@@ -252,12 +290,15 @@ void usb_health_reset_started(void)
 }
 void usb_health_status(void)
 {
+    ESP_LOGI(TAG,"Policy: root_restart=all_devices_failed fast_idle_ms=%lld idle_ms=%lld deadline_ms=%lld check_ms=%lld recovery_check_ms=%lld failure_limit=%u cooldown_ms=%lld",
+        (long long)(FAST_IDLE_US/1000),(long long)(IDLE_US/1000),(long long)(DEADLINE_US/1000),
+        (long long)(CHECK_US/1000),(long long)(RECOVERY_CHECK_US/1000),(unsigned)FAILURE_LIMIT,(long long)(RESET_COOLDOWN_US/1000));
     for (unsigned i=0; i<HEALTH_DEVICES; ++i) {
         health_device_t *d = &devices[i];
         if (d->device)
-            ESP_LOGI(TAG, "addr=%u probes=%lu replies=%lu stalls=%lu failures=%u pending=%d gone=%d held=%d recent_reports=%lu fast=%d",
+            ESP_LOGI(TAG, "addr=%u probes=%lu replies=%lu stalls=%lu failures=%u pending=%d pending_led=%d gone=%d held=%d recent_reports=%lu fast=%d",
                      d->address, (unsigned long)d->probes, (unsigned long)d->replies,
-                     (unsigned long)d->stalls, d->failures, d->pending, d->gone, d->held,
+                     (unsigned long)d->stalls, d->failures, d->pending, d->pending_led!=NULL, d->gone, d->held,
                      (unsigned long)d->recent_reports, esp_timer_get_time() < d->fast_until);
     }
 }
